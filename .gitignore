@@ -3,3 +3,5 @@ coverage/
 *.sqlite
 *.sqlite-*
 .DS_Store
+.devenv/
+.direnv/
