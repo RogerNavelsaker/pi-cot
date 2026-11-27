@@ -40,7 +40,7 @@ Profiles without a selector remain available for explicit cot_filter use. A save
 
 ### Adaptive profile learning (opt-in)
 
-Automatic learning is off by default. Set PI_COT_AUTO_PROFILE=1 to allow COT to ask the currently active Pi model for a profile after it sees at least three unmatched outputs of 8,192 characters or more from the same tool/command family in one session within 24 hours. The background request receives up to three unchanged 4,096-character excerpts; they may contain secrets. The model does not receive the full tool arguments. Enabling this setting explicitly opts into sending these excerpts to the active model; rely on the session model or an external proxy/MCP for protection. A candidate must use the bounded declarative filter DSL (generated regex filters are disabled), pass model validation, preserve non-empty examples, and reduce the stored examples by at least 20% before COT saves it.
+Automatic learning is off by default. Set PI_COT_AUTO_PROFILE=1 to allow COT to ask the currently active Pi model for a profile after it captures at least three eligible outputs of 8,192 characters or more from the same scoped tool/command target in one session within 24 hours. Bash profiles are scoped by command family; other tools require exact path, pattern, glob, or query inputs. These exact scope values are kept in COT's local SQLite vault for matching; source reads are excluded from automatic learning. The background request receives up to three unchanged 4,096-character excerpts; they may contain secrets. For non-Bash tools, the model receives the tool name and excerpts, not the input values. Enabling this setting explicitly opts into sending these excerpts to the active model; rely on the session model or an external proxy/MCP for protection. A candidate must use the bounded declarative filter DSL (generated regex filters are disabled), pass model validation, preserve non-empty examples, and reduce the stored examples by at least 20% before COT saves it. Existing unscoped generated profiles remain stored but are no longer applied.
 
 Eligible output excerpts are sent unchanged to the active model provider and may contain sensitive data. Keep learning disabled unless you explicitly accept this; protection must come from the session model or an external proxy/MCP. Originals stay local in COT storage and remain retrievable by handle.
 
@@ -65,7 +65,9 @@ Settings are global and stored in `~/.local/share/pi/COT/vault.sqlite`. Stored c
 
 The first-run catalog contains **100+ command-prefix patterns** derived from [LeanCTX pattern families](https://github.com/yvgude/lean-ctx/tree/main/rust/src/core/patterns) and [RTK's command coverage table](https://www.rtk-ai.app/docs/resources/what-rtk-covers/). It spans Git/GitHub/Graphite; file and search tools; Rust, JavaScript/TypeScript, Python, Go, Ruby, .NET, JVM, PHP and other build/test tools; cloud, container, deployment and security CLIs; plus common language runtimes. The catalog uses deterministic head/tail line truncation with tail-heavy budgets for tests/builds/logs and head-heavy budgets for listings; it is a broad baseline, not a copy of every upstream command-specific formatter.
 
-Oversized output from any unmatched tool (including MCP tools) still gets a bounded head/tail character preview in the original response, and the full output remains available under a recovery handle. This follows [Context Mode](https://github.com/mksglu/context-mode)'s concise-first mindset; COT's own recovery handle preserves the raw output, without adding command execution, sandboxing or batch APIs. Most-specific selectors win; saved profiles win ties against built-ins.
+Oversized output from an unmatched tool (including MCP tools) gets a bounded preview and a recovery handle. Read and grep previews preserve complete lines; other text results use bounded head/tail character previews. This follows [Context Mode](https://github.com/mksglu/context-mode)'s concise-first mindset; COT's own recovery handle preserves the raw output, without adding command execution, sandboxing or batch APIs. Most-specific selectors win; saved profiles win ties against built-ins.
+
+For `bun test`, the built-in deterministic summary retains recognized outcome and failure lines (including assertion details), counts omitted lines, and supplies `cot_get` raw-recovery instructions. Unrecognized output and failed runs without a failure count or failure marker fall back to a preview; long sets of failures may still require paging the raw result. Saved filters can override this built-in, except automatically generated filters on failed `bun test` runs.
 
 ## Configuration
 
@@ -75,9 +77,11 @@ COT requires a Pi runtime that supports Bun's `bun:sqlite` module.
 | --- | ---: | --- |
 | `PI_COT_RETENTION_DAYS` | `30` | Startup retention, integer from 1 to 36500 |
 | `PI_COT_WARN_BYTES` | `104857600` | Storage warning threshold (100 MiB) |
-| `PI_COT_THRESHOLD` | `2048` | Inline/preview character limit for ordinary tool results; `0` makes unmatched outputs handle-only |
-| `PI_COT_CODEMODE_THRESHOLD` | `2000` | Inline/preview character limit for codemode output; `0` makes unmatched outputs handle-only |
+| `PI_COT_THRESHOLD` | `2048` | Inline/preview character limit for ordinary tool results; `0` makes unmatched results and oversized read/grep results handle-only |
+| `PI_COT_CODEMODE_THRESHOLD` | `2000` | Inline character limit for Codemode output; larger results receive bounded complete-line previews with raw recovery, and `0` makes oversized results handle-only |
 | `PI_COT_AUTO_PROFILE` | off | Set to 1 to opt into background profile generation using the active model |
+
+For Bash results with a string `structuredContent.output`, COT replaces that field with bounded model-facing text while preserving sibling metadata. Nested Codemode scripts parsing machine JSON must account for this; raw output remains recoverable with `cot_get` using the handle shown in the response. For unsupported structured result shapes, COT returns the original `structuredContent` value unchanged while bounding visible text. Nested structured consumers may still receive that full value.
 
 The database lives at `~/.local/share/pi/COT/vault.sqlite`. Exported backups are created beside it. Review the source before installing: Pi extensions run with the agent's full permissions.
 
