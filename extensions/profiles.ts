@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 export interface FilterSelector {
   toolName: string;
   commandPrefix?: string;
@@ -6,10 +8,10 @@ export interface FilterSelector {
 
 export interface ToolTarget {
   key: string;
-  selector: FilterSelector;
+  selector?: FilterSelector;
 }
 
-const filterTypes = ["lines", "contains", "regex", "json-path", "truncate", "dedupe"];
+const filterTypes = ["lines", "contains", "regex", "json-path", "truncate", "dedupe", "bun-test-summary"];
 
 function shellCommandStart(command: string): string {
   let start = command.trimStart();
@@ -34,7 +36,14 @@ export function deriveTarget(toolName: string, input: any): ToolTarget {
       ?? command.match(/^(?:[^\s;|&]+\/)?([A-Za-z0-9_.+-]+)/)?.[1]?.toLowerCase();
     if (commandPrefix) return { key: "bash:" + commandPrefix, selector: { toolName, commandPrefix } };
   }
-  return { key: toolName, selector: { toolName } };
+  // shortcut: only common top-level identity fields scope native targets; add a stable field when a tool needs learned profiles.
+  const scopeKeys = ["path", "pattern", "glob", "query"].filter(key => input?.[key] !== undefined);
+  if (!scopeKeys.length || scopeKeys.some(key => typeof input[key] !== "string" || !input[key].trim() || input[key].length > 256)) {
+    return { key: toolName };
+  }
+  const scopedInput = Object.fromEntries(scopeKeys.map(key => [key, input[key]]));
+  const digest = createHash("sha256").update(JSON.stringify(scopedInput)).digest("hex");
+  return { key: `${toolName}:${digest}`, selector: { toolName, input: scopedInput } };
 }
 
 const linePreview = (commandPrefix: string) => {
@@ -74,7 +83,9 @@ const commandPrefixes = [...new Set([
 ])].sort((a, b) => b.length - a.length);
 
 // All families use deterministic head/tail reduction; unmatched oversized output still gets a bounded preview.
-export const BUILTIN_FILTERS = commandPrefixes.map(linePreview);
+export const BUILTIN_FILTERS = commandPrefixes.map(prefix => prefix === "bun test"
+  ? { ...linePreview(prefix), description: "Keep Bun test outcomes and failure evidence.", spec: { type: "bun-test-summary" } }
+  : linePreview(prefix));
 
 export function matchesSelector(toolName: string, input: any, selector: FilterSelector): boolean {
   if (toolName !== selector.toolName) return false;
@@ -194,6 +205,16 @@ function summarizeRepeatedLines(input: string): string {
 
 export function applyFilter(input: string, spec: any): string {
   if (Array.isArray(spec.steps)) return spec.steps.reduce((value: string, step: any) => applyFilter(value, step), input);
+  if (spec.type === "bun-test-summary") {
+    const lines = input.split("\n");
+    // shortcut: recognized Bun outcome/failure lines only; unrecognized formats fall back to full-output previews.
+    const outcome = /^(?:\s*(?:Test Summary:|\d+ pass(?:ed)?\b|\d+ fail(?:ed)?\b))/;
+    const failure = /^(?:\s*(?:FAIL\b|\(fail\)|AssertionError:|Expected:|Received:))/;
+    const selected = [...lines.filter(line => outcome.test(line)), ...lines.filter(line => failure.test(line))];
+    if (!selected.length) return input;
+    const omitted = lines.length - selected.length;
+    return selected.join("\n") + (omitted ? `\n...[${omitted} lines omitted]...` : "");
+  }
   const limit = Math.min(200, spec.limit ?? 80);
   if (spec.type === "lines") return input.split("\n").slice(Math.max(0, (spec.start ?? 1) - 1), spec.end ?? 100).join("\n");
   const matchingLines = (matches: (line: string) => boolean) => input.split("\n")

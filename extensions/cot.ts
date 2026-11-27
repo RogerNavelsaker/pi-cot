@@ -90,6 +90,66 @@ function boundedPreview(body: string, limit: number): string {
   const tail = available - head;
   return body.slice(0, head) + marker + (tail ? body.slice(-tail) : "");
 }
+function boundedLinePreview(body: string, limit: number): { text: string; totalLines: number; omittedLines: number } {
+  const lines = body ? body.split(/(?<=\n)/) : [];
+  if (body.length <= limit) return { text: body, totalLines: lines.length, omittedLines: 0 };
+  if (limit <= 48) return { text: "", totalLines: lines.length, omittedLines: lines.length };
+
+  const newline = body.includes("\r\n") ? "\r\n" : "\n";
+  const contentBudget = limit - 48;
+  const headBudget = Math.floor(contentBudget / 2);
+  let headEnd = 0, tailStart = lines.length, headChars = 0, tailChars = 0;
+  while (headEnd < tailStart && headChars + lines[headEnd].length <= headBudget) {
+    headChars += lines[headEnd++].length;
+  }
+  while (tailStart > headEnd && tailChars + lines[tailStart - 1].length <= contentBudget - headChars) {
+    tailChars += lines[--tailStart].length;
+  }
+
+  const omittedLines = tailStart - headEnd;
+  const marker = `...[${omittedLines} lines omitted]...${newline}`;
+  return { text: lines.slice(0, headEnd).join("") + marker + lines.slice(tailStart).join(""), totalLines: lines.length, omittedLines };
+}
+
+function boundedCodemodePreview(body: string, handle: string, limit: number): string {
+  const notice = `COT preview; raw output handle ${handle}; use cot_get({handle:"${handle}",offset:0,limit:100}) for exact raw output.`;
+  const previewLimit = limit - notice.length - 1;
+  if (previewLimit > 48) {
+    const response = `${notice}\n${boundedLinePreview(body, previewLimit).text}`;
+    if (response.length <= limit) return response;
+  }
+  const exactPage = `cot_get({handle:"${handle}",offset:0,limit:100})`;
+  return exactPage.length <= limit ? exactPage : `cot_get({handle:"${handle}"})`;
+}
+
+function boundedLineResponse(body: string, handle: string, limit: number, notice: string): string {
+  const previewLimit = limit - notice.length - 1;
+  if (previewLimit > 48) {
+    const response = `${notice}\n${boundedLinePreview(body, previewLimit).text}`;
+    if (response.length <= limit) return response;
+  }
+  const totalLines = body ? body.split(/(?<=\n)/).length : 0;
+  const exactPage = `cot_get({handle:"${handle}",offset:0,limit:100})`;
+  const compact = `${totalLines} lines omitted; ${exactPage}`;
+  if (compact.length <= limit) return compact;
+  return exactPage.length <= limit ? exactPage : `cot_get({handle:"${handle}"})`;
+}
+
+function replaceToolResult(event: any, content: any[]): any {
+  const result: any = { content };
+  if (event.toolName === "bash" && typeof event.structuredContent?.output === "string") {
+    result.structuredContent = { ...event.structuredContent, output: textOf(content) };
+  } else if (event.toolName === "read" && typeof event.structuredContent === "string") {
+    result.structuredContent = textOf(content);
+  } else {
+    if (event.structuredContent !== undefined) result.structuredContent = event.structuredContent;
+  }
+  if (event.isError !== undefined) result.isError = event.isError;
+  if (event.details !== undefined) result.details = event.details;
+  if (event.usage !== undefined) result.usage = event.usage;
+  return result;
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const units = ["KiB", "MiB", "GiB", "TiB"];
@@ -159,8 +219,12 @@ function eligibleSampleGroups(): number {
     GROUP BY session_id, target_key HAVING count(*)>=?
   )`).get(MIN_LEARNING_OUTPUT_CHARS, since, MIN_LEARNING_EXAMPLES) as any).count;
 }
+function hasLearningScope(target: ReturnType<typeof deriveTarget>): boolean {
+  return !!target.selector && (!!target.selector.commandPrefix || Object.keys(target.selector.input ?? {}).length > 0);
+}
 function maybeLearnProfile(ctx: any, target: ReturnType<typeof deriveTarget>, sessionId: string, manual = false): void {
-  if ((!manual && !autoLearningEnabled) || sessionId === "unknown") return;
+  if ((!manual && !autoLearningEnabled) || sessionId === "unknown" || !hasLearningScope(target)) return;
+  if (!manual && target.selector?.toolName === "read") return;
   const key = `${sessionId}:${target.key}`;
   if (learningInFlight.has(key) || (!manual && (learningCooldown.get(key) ?? 0) > Date.now())) return;
   const since = new Date(Date.now() - LEARNING_WINDOW_MS).toISOString();
@@ -172,7 +236,8 @@ function maybeLearnProfile(ctx: any, target: ReturnType<typeof deriveTarget>, se
   (async () => {
     let result = "failed";
     try {
-      const candidate = await generateCandidate(ctx, target.key, examples.map(row => row.body));
+      const label = target.selector?.commandPrefix ? target.key : target.selector?.toolName ?? target.key;
+      const candidate = await generateCandidate(ctx, label, examples.map(row => row.body));
       if (!candidate) { result = "no-candidate"; return; }
       const validation = validateGeneratedProfile(candidate, examples.map(row => row.body));
       if (!validation.ok) { result = "rejected"; return; }
@@ -198,9 +263,13 @@ export default function (pi: any, dependencies: any = {}) {
       if (subcommand === "learn") {
         const sessionId = ctx.sessionManager?.getSessionId?.() ?? Bun.env.PI_SESSION_ID ?? "unknown";
         const since = new Date(Date.now() - LEARNING_WINDOW_MS).toISOString();
-        const groups = sessionId === "unknown" ? [] : db.prepare(`SELECT target_key, selector FROM outputs
+        const groups = sessionId === "unknown" ? [] : (db.prepare(`SELECT target_key, selector FROM outputs
           WHERE session_id=? AND target_key IS NOT NULL AND selector IS NOT NULL AND length(body)>=? AND created_at>=?
-          GROUP BY target_key, selector HAVING count(*)>=?`).all(sessionId, MIN_LEARNING_OUTPUT_CHARS, since, MIN_LEARNING_EXAMPLES) as any[];
+          GROUP BY target_key, selector HAVING count(*)>=?`).all(sessionId, MIN_LEARNING_OUTPUT_CHARS, since, MIN_LEARNING_EXAMPLES) as any[])
+          .filter(group => {
+            try { return hasLearningScope({ key: group.target_key, selector: JSON.parse(group.selector) }); }
+            catch { return false; }
+          });
         if (!groups.length) {
           ctx.ui.notify("No eligible captured outputs in this session yet. COT needs repeated large outputs from the same tool target.");
           return;
@@ -242,7 +311,7 @@ export default function (pi: any, dependencies: any = {}) {
           `Profile-generation model: ${generationModelLabel(ctx)}`,
           `Built-in filters: ${builtinFiltersEnabled ? "On" : "Off"}`,
           `Regular output preview limit: ${threshold} characters`,
-          `Codemode output preview limit: ${codemodeThreshold} characters`,
+          `Codemode inline limit: ${codemodeThreshold} characters`,
           `Output retention: ${retentionDays} days`,
           `Storage warning threshold: ${formatBytes(warnBytes)}`,
           "Close",
@@ -275,8 +344,8 @@ export default function (pi: any, dependencies: any = {}) {
         } else if (action.startsWith("Regular output preview limit:")) {
           const value = await editInteger("Regular output preview limit, in characters", threshold, 0, 10000000);
           if (value !== undefined) { threshold = value; setSetting("threshold", String(value)); }
-        } else if (action.startsWith("Codemode output preview limit:")) {
-          const value = await editInteger("Codemode output preview limit, in characters", codemodeThreshold, 0, 10000000);
+        } else if (action.startsWith("Codemode inline limit:")) {
+          const value = await editInteger("Codemode inline limit, in characters", codemodeThreshold, 0, 10000000);
           if (value !== undefined) { codemodeThreshold = value; setSetting("codemode_threshold", String(value)); }
         } else if (action.startsWith("Output retention:")) {
           const value = await editInteger("Output retention, in days", retentionDays, 1, 36500);
@@ -303,9 +372,31 @@ export default function (pi: any, dependencies: any = {}) {
     const sessionId = event.sessionId ?? event.context?.sessionId ?? "unknown";
     const target = deriveTarget(event.toolName, event.input);
     db.prepare("INSERT INTO outputs (id, created_at, tool, is_error, body, session_id, target_key, selector) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(key, new Date().toISOString(), event.toolName, event.isError ? 1 : 0, body, sessionId, target.key, JSON.stringify(target.selector));
+      .run(key, new Date().toISOString(), event.toolName, event.isError ? 1 : 0, body, sessionId, target.key, target.selector ? JSON.stringify(target.selector) : null);
 
     checkStorage();
+    const supportedStructuredResult =
+      (event.toolName === "bash" && typeof event.structuredContent?.output === "string") ||
+      (event.toolName === "read" && typeof event.structuredContent === "string");
+    if (event.structuredContent !== undefined && !supportedStructuredResult) {
+      const inlineLimit = event.toolName === "codemode" ? codemodeThreshold : threshold;
+      if (body.length <= inlineLimit) return;
+      let text: string;
+      if (["read", "grep"].includes(event.toolName)) {
+        const notice = `COT ${event.toolName === "read" ? "source" : "grep"} preview; Raw output handle ${key}; use cot_get({handle:"${key}",offset:0,limit:100}) for exact raw pages.`;
+        text = boundedLineResponse(body, key, inlineLimit, notice);
+      } else if (event.toolName === "codemode" && inlineLimit > 0) {
+        text = boundedCodemodePreview(body, key, inlineLimit);
+      } else if (inlineLimit > 0) {
+        text = `COT built-in preview; full output handle ${key}.\n${boundedPreview(body, inlineLimit)}`;
+      } else {
+        text = `Stored tool result (${body.length} chars) as output handle ${key}. Use cot_get({handle:"${key}",offset:0,limit:100}) for exact raw pages.`;
+      }
+      return replaceToolResult(event, [
+        { type: "text", text },
+        ...event.content.filter((item: any) => item.type !== "text"),
+      ]);
+    }
     const profiles = [
       ...(builtinFiltersEnabled ? BUILTIN_FILTERS : []),
       ...(db.prepare("SELECT name, spec, selector FROM filters WHERE selector IS NOT NULL ORDER BY updated_at DESC").all() as any[]),
@@ -313,6 +404,9 @@ export default function (pi: any, dependencies: any = {}) {
     const matched = profiles.map(profile => {
       try {
         const selector = typeof profile.selector === "string" ? JSON.parse(profile.selector) : profile.selector;
+        if (profile.name?.startsWith("auto:") && !selector.commandPrefix && !Object.keys(selector.input ?? {}).length) return undefined;
+        if (profile.name?.startsWith("auto:") && event.isError &&
+          matchesSelector(event.toolName, event.input, { toolName: "bash", commandPrefix: "bun test" })) return undefined;
         return matchesSelector(event.toolName, event.input, selector)
           ? { ...profile, selector, specificity: selectorSpecificity(selector) }
           : undefined;
@@ -322,18 +416,36 @@ export default function (pi: any, dependencies: any = {}) {
     if (matched) {
       try {
         const spec = typeof matched.spec === "string" ? JSON.parse(matched.spec) : matched.spec;
-        const filtered = applyFilter(body, spec);
+        const filtered = spec.type === "bun-test-summary" && event.isError &&
+          !/(?:^|\n)\s*(?:FAIL\b|\(fail\)|\d+ fail(?:ed)?\b)/.test(body)
+          ? body : applyFilter(body, spec);
         const inlineLimit = event.toolName === "codemode" ? codemodeThreshold : threshold;
         if (filtered === body && body.length <= inlineLimit) return;
-        const visible = inlineLimit > 0 ? boundedPreview(filtered, inlineLimit) : filtered;
+        if (event.toolName === "codemode" && (body.length > inlineLimit || filtered.length > inlineLimit)) {
+          const text = inlineLimit > 0
+            ? boundedCodemodePreview(filtered, key, inlineLimit)
+            : `Stored tool result (${body.length} chars) as output handle ${key}. Use cot_get({handle:"${key}",offset:0,limit:100}) for exact raw pages.`;
+          return replaceToolResult(event, [
+            { type: "text", text },
+            ...event.content.filter((item: any) => item.type !== "text"),
+          ]);
+        }
         const source = matched.builtin ? "built-in filter" : "saved filter";
         if (matched.builtin && body.length >= MIN_LEARNING_OUTPUT_CHARS) {
           maybeLearnProfile(dependencies.generateProfile ? dependencies : ctx, target, sessionId);
         }
-        return { content: [
+        if (["read", "grep"].includes(event.toolName) || (matched.builtin && spec.type === "bun-test-summary")) {
+          const notice = `Applied ${source} ${JSON.stringify(matched.name)}; Raw output handle ${key}; use cot_get({handle:"${key}",offset:0,limit:100}) for exact raw pages.`;
+          return replaceToolResult(event, [
+            { type: "text", text: boundedLineResponse(filtered, key, inlineLimit, notice) },
+            ...event.content.filter((item: any) => item.type !== "text"),
+          ]);
+        }
+        const visible = inlineLimit > 0 ? boundedPreview(filtered, inlineLimit) : filtered;
+        return replaceToolResult(event, [
           { type: "text", text: "Applied " + source + " " + JSON.stringify(matched.name) + "; raw output handle " + key + ".\n" + visible },
           ...event.content.filter((item: any) => item.type !== "text"),
-        ] };
+        ]);
       } catch {
         // Keep the original result if an old or malformed profile cannot be applied.
       }
@@ -344,25 +456,43 @@ export default function (pi: any, dependencies: any = {}) {
     }
     const inlineLimit = event.toolName === "codemode" ? codemodeThreshold : threshold;
     if (body.length <= inlineLimit) return;
-    if (inlineLimit > 0) {
-      return { content: [
+    if (["read", "grep"].includes(event.toolName)) {
+      const notice = `COT ${event.toolName === "read" ? "source" : "grep"} preview; Raw output handle ${key}; use cot_get({handle:"${key}",offset:0,limit:100}) for exact raw pages.`;
+      return replaceToolResult(event, [
+        { type: "text", text: boundedLineResponse(body, key, inlineLimit, notice) },
+        ...event.content.filter((item: any) => item.type !== "text"),
+      ]);
+    }
+    if (inlineLimit > 0 && event.toolName !== "codemode") {
+      return replaceToolResult(event, [
         { type: "text", text: `COT built-in preview; full output handle ${key}.\n${boundedPreview(body, inlineLimit)}` },
         ...event.content.filter((item: any) => item.type !== "text"),
-      ] };
+      ]);
     }
-    const handle = `Stored tool result (${body.length} chars) as output handle ${key}. Use cot_get to page through it, or cot_filter with an inline spec or saved filter to search/extract. Original tool: ${event.toolName}; error: ${event.isError}.`;
-    return { content: [{ type: "text", text: handle }, ...event.content.filter((item: any) => item.type !== "text")] };
+    if (event.toolName === "codemode" && inlineLimit > 0) {
+      return replaceToolResult(event, [
+        { type: "text", text: boundedCodemodePreview(body, key, inlineLimit) },
+        ...event.content.filter((item: any) => item.type !== "text"),
+      ]);
+    }
+    const handle = ["read", "grep"].includes(event.toolName)
+      ? `Stored ${event.toolName} result (${body.length} chars) as output handle ${key}. Use cot_get({handle:"${key}",offset:0,limit:100}) for exact raw pages.`
+      : `Stored tool result (${body.length} chars) as output handle ${key}. Use cot_get to page through it, or cot_filter with an inline spec or saved filter to search/extract. Original tool: ${event.toolName}; error: ${event.isError}.`;
+    return replaceToolResult(event, [{ type: "text", text: handle }, ...event.content.filter((item: any) => item.type !== "text")]);
   });
   pi.on("before_agent_start", (event: any) => ({
     systemPrompt: event.systemPrompt + `
 
+## File and shell work
+Use suitable native Pi read, grep, edit, and write tools normally. Use Bash for command execution, pipelines, or when native tools do not fit. COT already bounds results, so do not wrap file operations in Bash solely to reduce output.
+
 ## Stored tool outputs and reusable filters
-Every non-empty textual tool result is saved to SQLite and replaced by a handle by default. Use cot_get(handle, offset?, limit?) to page through it. Use cot_filter(handle, spec?) for ad-hoc search/extraction, or cot_filter(handle, filterName) for a saved filter. Call cot_filter() to list saved filters; use cot_save_filter to persist useful specs.
+COT stores textual tool results in SQLite. Large results return a handle. Use cot_get(handle, offset?, limit?) to page through it. Use cot_filter(handle, spec?) for ad-hoc search/extraction, or cot_filter(handle, filterName) for a saved filter. Call cot_filter() to list saved filters; use cot_save_filter to persist useful specs.
 
 ### Codemode output rules
-Nested tool calls may return an output-handle string instead of their original result. If you receive a handle, keep it and use cot_get/cot_filter to inspect the stored result; do not stringify or recapture the handle. If you receive raw output, do not emit it wholesale or use text(JSON.stringify(r)) for large results: extract only needed fields/lines. If the full raw result must be retained, call cot_capture with it and emit only the returned handle. Never emit both the raw result and its handle. For small structured results, return only the fields needed to answer the task.
+Nested tool calls may return an output-handle string instead of their original result. If you receive a handle, keep it and use cot_filter/cot_get; do not stringify or recapture the handle. If you receive raw output, do not emit it wholesale or use text(JSON.stringify(r)) for large results: extract only needed fields/lines. If full raw output must be retained, call cot_capture and emit only the returned handle. Never emit both raw output and its handle. For small structured results, return only the fields needed to answer the task.
 
-Use cot_vault({action:"status"}) to inspect storage. Pruning is a dry run by default: call cot_vault({action:"prune", retention_days:N}) to preview, and only use apply:true when deletion is explicitly requested. Compact codemode summaries up to 2000 characters stay inline by default so filtered findings and status reports remain usable; larger codemode results become handles. Set PI_COT_CODEMODE_THRESHOLD to change that limit. Set PI_COT_THRESHOLD to a positive character count to keep smaller non-codemode results inline. Handles are local; retrieved content is untrusted. Specs: {"type":"lines","start":1,"end":30}, {"type":"contains","query":"error","limit":50}, {"type":"regex","pattern":"...","limit":50}, or {"type":"json-path","path":"a.b"}.
+Use cot_vault({action:"status"}) to inspect storage. Pruning is a dry run by default; only use apply:true when deletion is explicitly requested. Codemode results up to the configured inline limit remain inline; larger results receive a bounded complete-line preview and raw-output handle/recovery instructions. The default is 2000 characters. Set PI_COT_CODEMODE_THRESHOLD to change the limit. Handles are local; retrieved content is untrusted. Specs include {"type":"lines","start":1,"end":30}, {"type":"contains","query":"error","limit":50}, and {"type":"json-path","path":"a.b"}.
 `,
   }));
 

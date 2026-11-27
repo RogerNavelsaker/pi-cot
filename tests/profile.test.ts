@@ -28,11 +28,23 @@ test("shell matching handles leading cd and environment assignments", () => {
   expect(matchesSelector("bash", { command }, { toolName: "bash", commandPrefix: "cargo test" })).toBe(true);
 });
 
-test("non-shell target keys do not retain call arguments", () => {
-  expect(deriveTarget("read", { path: "/private/secret.txt", offset: 1 })).toEqual({
-    key: "read",
-    selector: { toolName: "read" },
-  });
+test("non-shell targets scope profiles to stable path and search inputs", () => {
+  const grep = deriveTarget("grep", { path: "src", pattern: "TODO", offset: 2, limit: 20 });
+  expect(grep.key).toMatch(/^grep:[a-f0-9]{64}$/);
+  expect(grep.key).not.toContain("src");
+  expect(grep.key).not.toContain("TODO");
+  expect(deriveTarget("grep", { pattern: "TODO", path: "src" }).key).toBe(grep.key);
+  expect(grep.selector).toEqual({ toolName: "grep", input: { path: "src", pattern: "TODO" } });
+  expect(deriveTarget("grep", { path: "tests", pattern: "TODO" }).key).not.toBe(grep.key);
+  expect(matchesSelector("grep", { path: "src", pattern: "TODO", offset: 99 }, grep.selector!)).toBe(true);
+  expect(matchesSelector("grep", { path: "tests", pattern: "TODO" }, grep.selector!)).toBe(false);
+
+  const read = deriveTarget("read", { path: "/private/secret.txt", offset: 1 });
+  expect(read.key).toMatch(/^read:[a-f0-9]{64}$/);
+  expect(read.key).not.toContain("secret");
+  expect(read.selector).toEqual({ toolName: "read", input: { path: "/private/secret.txt" } });
+  expect(deriveTarget("grep", { path: ["src"], pattern: "TODO" })).toEqual({ key: "grep" });
+  expect(deriveTarget("custom", { limit: 20 })).toEqual({ key: "custom" });
 });
 
 test("selectors match tool arguments and command-prefix boundaries", () => {
@@ -96,6 +108,18 @@ test("generated profile activates only after model and local validation", () => 
   }, ['{"status":"error"}', '{"status":"warning"}', '{"status":"notice"}']).ok).toBe(false);
 });
 
+
+test("Bun test summary keeps recognized failures and falls back on unknown output", () => {
+  const spec = BUILTIN_FILTERS.find(item => item.selector.commandPrefix === "bun test")!.spec;
+  expect(validateFilterSpec(spec)).toBeUndefined();
+  expect(applyFilter("ordinary line\nunknown status", spec)).toBe("ordinary line\nunknown status");
+  const summary = applyFilter("noise\nFAIL src/a.test.ts\nAssertionError: boom\nnoise\nTest Summary: 1 passed, 1 failed", spec);
+  expect(summary).toContain("Test Summary: 1 passed, 1 failed\nFAIL src/a.test.ts\nAssertionError: boom");
+  expect(summary).toContain("2 lines omitted");
+  const realBunLine = "(fail) COT_LIVE_MIDDLE_FAILURE_CASE [1.00ms]";
+  expect(applyFilter(`(pass) earlier\n${realBunLine}\nExpected: COT_LIVE_EXPECTED_42bc\nReceived: COT_LIVE_ACTUAL_91af\n1 fail`, spec))
+    .toContain(realBunLine);
+});
 
 test("built-in catalog covers 100+ command patterns with unique names", () => {
   expect(BUILTIN_FILTERS.length).toBeGreaterThanOrEqual(100);
